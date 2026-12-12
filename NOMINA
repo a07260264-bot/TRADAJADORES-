@@ -1,0 +1,376 @@
+"""
+CONTROL DE TRABAJADORES Y PAGOS - TIENDA
+Python + Tkinter + SQLite
+
+Ejecutar:
+    python control_trabajadores.py
+
+Crea automaticamente la base de datos trabajadores_tienda.db.
+Configuración inicial:
+- Ever: $100 por hora
+- Juan: $80 por hora
+- Jose: $40 por hora
+- Jornada de referencia: 10 horas al día
+- Frecuencia de pago: semanal
+
+El dueño registra las horas realmente trabajadas para calcular cada pago.
+"""
+
+import sqlite3
+import tkinter as tk
+from tkinter import ttk, messagebox
+from pathlib import Path
+from datetime import date
+
+DB = Path(__file__).with_name("trabajadores_tienda.db")
+
+
+def conectar():
+    return sqlite3.connect(DB)
+
+
+def iniciar_bd():
+    with conectar() as con:
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS trabajadores (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                nombre TEXT NOT NULL UNIQUE,
+                puesto TEXT DEFAULT '',
+                pago_hora REAL NOT NULL DEFAULT 0 CHECK(pago_hora >= 0),
+                activo INTEGER NOT NULL DEFAULT 1
+            )
+        """)
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS jornadas (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                trabajador_id INTEGER NOT NULL,
+                fecha TEXT NOT NULL,
+                horas REAL NOT NULL CHECK(horas >= 0),
+                nota TEXT DEFAULT '',
+                FOREIGN KEY(trabajador_id) REFERENCES trabajadores(id)
+            )
+        """)
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS descuentos (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                trabajador_id INTEGER NOT NULL,
+                fecha TEXT NOT NULL,
+                concepto TEXT NOT NULL,
+                monto REAL NOT NULL CHECK(monto >= 0),
+                FOREIGN KEY(trabajador_id) REFERENCES trabajadores(id)
+            )
+        """)
+        tarifas = (("Ever", 100), ("Juan", 80), ("Jose", 40))
+        for nombre, tarifa in tarifas:
+            con.execute(
+                """INSERT INTO trabajadores(nombre, puesto, pago_hora)
+                   VALUES(?,?,?)
+                   ON CONFLICT(nombre) DO UPDATE SET
+                   pago_hora=excluded.pago_hora""",
+                (nombre, "Empleado", tarifa)
+            )
+
+
+class ControlTienda(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("Control de trabajadores y pagos - Tienda")
+        self.geometry("1080x700")
+        self.minsize(900, 600)
+        self.crear_ui()
+        self.actualizar_todo()
+
+    def crear_ui(self):
+        ttk.Label(self, text="CONTROL DE TRABAJADORES Y PAGOS",
+                  font=("Arial", 19, "bold")).pack(pady=(12, 2))
+        ttk.Label(self, text="Registro de horas, pago por hora, descuentos y pago neto",
+                  font=("Arial", 10)).pack(pady=(0, 10))
+        self.tabs = ttk.Notebook(self)
+        self.t_trab = ttk.Frame(self.tabs, padding=10)
+        self.t_horas = ttk.Frame(self.tabs, padding=10)
+        self.t_desc = ttk.Frame(self.tabs, padding=10)
+        self.t_nomina = ttk.Frame(self.tabs, padding=10)
+        self.tabs.add(self.t_trab, text="Trabajadores y tarifa")
+        self.tabs.add(self.t_horas, text="Registrar horas")
+        self.tabs.add(self.t_desc, text="Descuentos")
+        self.tabs.add(self.t_nomina, text="Pago / nómina")
+        self.tabs.pack(fill="both", expand=True, padx=12, pady=8)
+        self.ui_trabajadores()
+        self.ui_horas()
+        self.ui_descuentos()
+        self.ui_nomina()
+
+    def ui_trabajadores(self):
+        f = self.t_trab
+        ttk.Label(f, text="Nombre").grid(row=0, column=0, sticky="w")
+        ttk.Label(f, text="Puesto").grid(row=0, column=1, sticky="w")
+        ttk.Label(f, text="Pago por hora ($)").grid(row=0, column=2, sticky="w")
+        self.e_nombre = ttk.Entry(f, width=25)
+        self.e_puesto = ttk.Entry(f, width=22)
+        self.e_tarifa = ttk.Entry(f, width=16)
+        self.e_nombre.grid(row=1, column=0, padx=4, pady=5)
+        self.e_puesto.grid(row=1, column=1, padx=4, pady=5)
+        self.e_tarifa.grid(row=1, column=2, padx=4, pady=5)
+        ttk.Button(f, text="Agregar trabajador", command=self.agregar_trabajador).grid(
+            row=1, column=3, padx=8)
+        ttk.Label(f, text="Para cambiar la tarifa: selecciona al trabajador y usa los campos de arriba.",
+                  wraplength=850).grid(row=2, column=0, columnspan=4, sticky="w", pady=8)
+        ttk.Button(f, text="Actualizar datos del seleccionado",
+                   command=self.editar_trabajador).grid(row=3, column=0, sticky="w", pady=3)
+        self.tab_trab = ttk.Treeview(f, columns=("id","nombre","puesto","tarifa","estado"),
+                                     show="headings", height=16)
+        for c, title, width in [
+            ("id","ID",55),("nombre","Trabajador",220),("puesto","Puesto",190),
+            ("tarifa","Pago por hora",150),("estado","Estado",100)
+        ]:
+            self.tab_trab.heading(c, text=title)
+            self.tab_trab.column(c, width=width, anchor="center")
+        self.tab_trab.grid(row=4, column=0, columnspan=4, sticky="nsew", pady=10)
+        ttk.Button(f, text="Dar de baja / reactivar seleccionado",
+                   command=self.cambiar_estado).grid(row=5, column=0, sticky="w")
+        f.rowconfigure(4, weight=1)
+        f.columnconfigure(0, weight=1)
+
+    def ui_horas(self):
+        f = self.t_horas
+        ttk.Label(f, text="Trabajador").grid(row=0, column=0, sticky="w")
+        ttk.Label(f, text="Fecha (AAAA-MM-DD)").grid(row=0, column=1, sticky="w")
+        ttk.Label(f, text="Horas trabajadas").grid(row=0, column=2, sticky="w")
+        ttk.Label(f, text="Nota (opcional)").grid(row=0, column=3, sticky="w")
+        self.h_trab = ttk.Combobox(f, state="readonly", width=25)
+        self.h_fecha = ttk.Entry(f, width=16)
+        self.h_fecha.insert(0, date.today().isoformat())
+        self.h_horas = ttk.Entry(f, width=12)
+        self.h_nota = ttk.Entry(f, width=24)
+        self.h_trab.grid(row=1,column=0,padx=4,pady=5)
+        self.h_fecha.grid(row=1,column=1,padx=4,pady=5)
+        self.h_horas.grid(row=1,column=2,padx=4,pady=5)
+        self.h_nota.grid(row=1,column=3,padx=4,pady=5)
+        ttk.Button(f, text="Guardar jornada", command=self.agregar_jornada).grid(
+            row=1,column=4,padx=8)
+        self.tab_horas = ttk.Treeview(f, columns=("fecha","trabajador","horas","nota"),
+                                      show="headings", height=18)
+        for c,t,w in [("fecha","Fecha",140),("trabajador","Trabajador",230),
+                      ("horas","Horas",110),("nota","Nota",300)]:
+            self.tab_horas.heading(c,text=t); self.tab_horas.column(c,width=w,anchor="center")
+        self.tab_horas.grid(row=2,column=0,columnspan=5,sticky="nsew",pady=12)
+        f.rowconfigure(2,weight=1)
+        f.columnconfigure(3,weight=1)
+
+    def ui_descuentos(self):
+        f = self.t_desc
+        ttk.Label(f,text="Trabajador").grid(row=0,column=0,sticky="w")
+        ttk.Label(f,text="Fecha (AAAA-MM-DD)").grid(row=0,column=1,sticky="w")
+        ttk.Label(f,text="Concepto / motivo").grid(row=0,column=2,sticky="w")
+        ttk.Label(f,text="Monto ($)").grid(row=0,column=3,sticky="w")
+        self.d_trab = ttk.Combobox(f,state="readonly",width=25)
+        self.d_fecha = ttk.Entry(f,width=16); self.d_fecha.insert(0,date.today().isoformat())
+        self.d_concepto = ttk.Entry(f,width=30)
+        self.d_monto = ttk.Entry(f,width=12)
+        self.d_trab.grid(row=1,column=0,padx=4,pady=5)
+        self.d_fecha.grid(row=1,column=1,padx=4,pady=5)
+        self.d_concepto.grid(row=1,column=2,padx=4,pady=5)
+        self.d_monto.grid(row=1,column=3,padx=4,pady=5)
+        ttk.Button(f,text="Guardar descuento",command=self.agregar_descuento).grid(
+            row=1,column=4,padx=8)
+        ttk.Label(f,text="Registra solo descuentos procedentes y documentados; el programa no determina si una deducción es legal.",
+                  wraplength=850).grid(row=2,column=0,columnspan=5,sticky="w",pady=10)
+        self.tab_desc = ttk.Treeview(f,columns=("fecha","trabajador","concepto","monto"),
+                                     show="headings",height=17)
+        for c,t,w in [("fecha","Fecha",140),("trabajador","Trabajador",210),
+                      ("concepto","Concepto",350),("monto","Monto",120)]:
+            self.tab_desc.heading(c,text=t); self.tab_desc.column(c,width=w,anchor="center")
+        self.tab_desc.grid(row=3,column=0,columnspan=5,sticky="nsew",pady=10)
+        f.rowconfigure(3,weight=1)
+        f.columnconfigure(2,weight=1)
+
+    def ui_nomina(self):
+        f = self.t_nomina
+        ttk.Label(f,text="Desde (AAAA-MM-DD)").grid(row=0,column=0,sticky="w")
+        ttk.Label(f,text="Hasta (AAAA-MM-DD)").grid(row=0,column=1,sticky="w")
+        hoy = date.today()
+        inicio_semana = hoy - __import__("datetime").timedelta(days=hoy.weekday())
+        fin_semana = inicio_semana + __import__("datetime").timedelta(days=6)
+        self.n_desde = ttk.Entry(f,width=17); self.n_desde.insert(0,inicio_semana.isoformat())
+        self.n_hasta = ttk.Entry(f,width=17); self.n_hasta.insert(0,fin_semana.isoformat())
+        self.n_desde.grid(row=1,column=0,padx=4,pady=5,sticky="w")
+        self.n_hasta.grid(row=1,column=1,padx=4,pady=5,sticky="w")
+        ttk.Button(f,text="Calcular pago del periodo",command=self.calcular_nomina).grid(
+            row=1,column=2,padx=8)
+        ttk.Label(f,text="Configuración: pago semanal; jornada de referencia de 10 horas al día. Registra las horas reales de cada trabajador.",
+                  wraplength=850).grid(row=2,column=0,columnspan=3,sticky="w",pady=4)
+        ttk.Label(f,text="Cálculo: horas registradas × tarifa por hora − descuentos registrados.",
+                  wraplength=850).grid(row=3,column=0,columnspan=3,sticky="w",pady=6)
+        self.tab_nomina = ttk.Treeview(
+            f,columns=("trabajador","horas","tarifa","bruto","descuentos","neto"),
+            show="headings",height=15)
+        for c,t,w in [("trabajador","Trabajador",170),("horas","Horas",100),
+                      ("tarifa","Pago/hora",110),("bruto","Pago bruto",130),
+                      ("descuentos","Descuentos",130),("neto","Pago neto",140)]:
+            self.tab_nomina.heading(c,text=t); self.tab_nomina.column(c,width=w,anchor="center")
+        self.tab_nomina.grid(row=4,column=0,columnspan=3,sticky="nsew",pady=8)
+        self.lbl_total = ttk.Label(f,text="Totales: $0.00",font=("Arial",13,"bold"))
+        self.lbl_total.grid(row=5,column=0,columnspan=3,sticky="w",pady=12)
+        f.rowconfigure(4,weight=1)
+        f.columnconfigure(2,weight=1)
+
+    def trabajador_seleccionado(self, combo):
+        try:
+            return int(combo.get().split(" - ")[0])
+        except (ValueError, IndexError):
+            return None
+
+    def agregar_trabajador(self):
+        nombre=self.e_nombre.get().strip()
+        puesto=self.e_puesto.get().strip()
+        try:
+            tarifa=float(self.e_tarifa.get())
+            if not nombre or tarifa < 0: raise ValueError
+        except ValueError:
+            messagebox.showerror("Revisa los datos","Escribe nombre y una tarifa por hora válida (cero o mayor).")
+            return
+        try:
+            with conectar() as con:
+                con.execute("INSERT INTO trabajadores(nombre,puesto,pago_hora) VALUES(?,?,?)",
+                            (nombre,puesto,tarifa))
+        except sqlite3.IntegrityError:
+            messagebox.showerror("Nombre repetido","Ya existe un trabajador con ese nombre.")
+            return
+        self.e_nombre.delete(0,tk.END); self.e_puesto.delete(0,tk.END); self.e_tarifa.delete(0,tk.END)
+        self.actualizar_todo()
+
+    def editar_trabajador(self):
+        sel=self.tab_trab.selection()
+        if not sel:
+            messagebox.showwarning("Selecciona","Selecciona un trabajador de la tabla.")
+            return
+        tid=self.tab_trab.item(sel[0])["values"][0]
+        nombre=self.e_nombre.get().strip()
+        puesto=self.e_puesto.get().strip()
+        try:
+            tarifa=float(self.e_tarifa.get())
+            if not nombre or tarifa < 0: raise ValueError
+        except ValueError:
+            messagebox.showerror("Revisa los datos","Captura nombre, puesto y tarifa válida.")
+            return
+        try:
+            with conectar() as con:
+                con.execute("UPDATE trabajadores SET nombre=?,puesto=?,pago_hora=? WHERE id=?",
+                            (nombre,puesto,tarifa,tid))
+        except sqlite3.IntegrityError:
+            messagebox.showerror("Nombre repetido","Ya existe otro trabajador con ese nombre.")
+            return
+        self.actualizar_todo()
+        messagebox.showinfo("Actualizado","Se actualizaron los datos del trabajador.")
+
+    def cambiar_estado(self):
+        sel=self.tab_trab.selection()
+        if not sel:
+            messagebox.showwarning("Selecciona","Selecciona un trabajador.")
+            return
+        vals=self.tab_trab.item(sel[0])["values"]
+        tid=vals[0]
+        nuevo=0 if vals[4]=="Activo" else 1
+        with conectar() as con:
+            con.execute("UPDATE trabajadores SET activo=? WHERE id=?",(nuevo,tid))
+        self.actualizar_todo()
+
+    def agregar_jornada(self):
+        tid=self.trabajador_seleccionado(self.h_trab)
+        fecha=self.h_fecha.get().strip()
+        nota=self.h_nota.get().strip()
+        try:
+            date.fromisoformat(fecha)
+            horas=float(self.h_horas.get())
+            if tid is None or horas <= 0 or horas > 24: raise ValueError
+        except ValueError:
+            messagebox.showerror("Datos incorrectos","Selecciona trabajador, usa fecha AAAA-MM-DD y registra horas mayores que 0 y hasta 24.")
+            return
+        with conectar() as con:
+            con.execute("INSERT INTO jornadas(trabajador_id,fecha,horas,nota) VALUES(?,?,?,?)",
+                        (tid,fecha,horas,nota))
+        self.h_horas.delete(0,tk.END); self.h_nota.delete(0,tk.END)
+        self.actualizar_todo()
+
+    def agregar_descuento(self):
+        tid=self.trabajador_seleccionado(self.d_trab)
+        fecha=self.d_fecha.get().strip()
+        concepto=self.d_concepto.get().strip()
+        try:
+            date.fromisoformat(fecha)
+            monto=float(self.d_monto.get())
+            if tid is None or not concepto or monto <= 0: raise ValueError
+        except ValueError:
+            messagebox.showerror("Datos incorrectos","Selecciona trabajador, fecha válida, concepto y monto mayor que cero.")
+            return
+        with conectar() as con:
+            con.execute("INSERT INTO descuentos(trabajador_id,fecha,concepto,monto) VALUES(?,?,?,?)",
+                        (tid,fecha,concepto,monto))
+        self.d_concepto.delete(0,tk.END); self.d_monto.delete(0,tk.END)
+        self.actualizar_todo()
+
+    def calcular_nomina(self):
+        desde=self.n_desde.get().strip(); hasta=self.n_hasta.get().strip()
+        try:
+            date.fromisoformat(desde); date.fromisoformat(hasta)
+            if desde > hasta: raise ValueError
+        except ValueError:
+            messagebox.showerror("Fechas incorrectas","Usa fechas AAAA-MM-DD y revisa que 'Desde' no sea posterior a 'Hasta'.")
+            return
+        for item in self.tab_nomina.get_children():
+            self.tab_nomina.delete(item)
+        tot_bruto=tot_desc=tot_neto=0.0
+        with conectar() as con:
+            trabajadores=con.execute(
+                "SELECT id,nombre,pago_hora FROM trabajadores WHERE activo=1 ORDER BY nombre"
+            ).fetchall()
+            for tid,nombre,tarifa in trabajadores:
+                horas=con.execute(
+                    "SELECT COALESCE(SUM(horas),0) FROM jornadas WHERE trabajador_id=? AND fecha BETWEEN ? AND ?",
+                    (tid,desde,hasta)).fetchone()[0]
+                desc=con.execute(
+                    "SELECT COALESCE(SUM(monto),0) FROM descuentos WHERE trabajador_id=? AND fecha BETWEEN ? AND ?",
+                    (tid,desde,hasta)).fetchone()[0]
+                bruto=horas*tarifa
+                neto=bruto-desc
+                self.tab_nomina.insert("",tk.END,values=(
+                    nombre,f"{horas:.2f}",f"${tarifa:.2f}",f"${bruto:.2f}",
+                    f"${desc:.2f}",f"${neto:.2f}"
+                ))
+                tot_bruto+=bruto; tot_desc+=desc; tot_neto+=neto
+        self.lbl_total.config(text=f"Pago bruto total: ${tot_bruto:,.2f}   |   Descuentos registrados: ${tot_desc:,.2f}   |   Pago neto estimado: ${tot_neto:,.2f}")
+
+    def actualizar_todo(self):
+        for item in self.tab_trab.get_children(): self.tab_trab.delete(item)
+        for item in self.tab_horas.get_children(): self.tab_horas.delete(item)
+        for item in self.tab_desc.get_children(): self.tab_desc.delete(item)
+        with conectar() as con:
+            trabajadores=con.execute(
+                "SELECT id,nombre,puesto,pago_hora,activo FROM trabajadores ORDER BY id"
+            ).fetchall()
+            for r in trabajadores:
+                self.tab_trab.insert("",tk.END,values=(
+                    r[0],r[1],r[2],f"${r[3]:.2f}","Activo" if r[4] else "Inactivo"))
+            activos=[r for r in trabajadores if r[4]]
+            choices=[f"{r[0]} - {r[1]}" for r in activos]
+            self.h_trab["values"]=choices; self.d_trab["values"]=choices
+            if choices:
+                self.h_trab.current(0); self.d_trab.current(0)
+            horas=con.execute("""
+                SELECT j.fecha,t.nombre,j.horas,j.nota
+                FROM jornadas j JOIN trabajadores t ON t.id=j.trabajador_id
+                ORDER BY j.fecha DESC,j.id DESC LIMIT 200
+            """).fetchall()
+            for r in horas: self.tab_horas.insert("",tk.END,values=r)
+            descs=con.execute("""
+                SELECT d.fecha,t.nombre,d.concepto,d.monto
+                FROM descuentos d JOIN trabajadores t ON t.id=d.trabajador_id
+                ORDER BY d.fecha DESC,d.id DESC LIMIT 200
+            """).fetchall()
+            for r in descs:
+                self.tab_desc.insert("",tk.END,values=(r[0],r[1],r[2],f"${r[3]:.2f}"))
+
+
+if __name__ == "__main__":
+    iniciar_bd()
+    ControlTienda().mainloop()
